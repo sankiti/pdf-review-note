@@ -83,6 +83,20 @@ export async function masksOf(docId: string) {
 export async function putMask(m: Mask) {
   await (await db()).put('masks', m);
 }
+export async function putMasks(ms: Mask[]) {
+  const tx = (await db()).transaction('masks', 'readwrite');
+  await Promise.all([...ms.map((m) => tx.store.put(m)), tx.done]);
+}
+/** 複数マスクを学習記録ごと削除 */
+export async function deleteMasks(ids: string[]) {
+  const tx = (await db()).transaction(['masks', 'reviews', 'logs'], 'readwrite');
+  const ops: Promise<unknown>[] = [];
+  for (const id of ids) {
+    ops.push(tx.objectStore('masks').delete(id), tx.objectStore('reviews').delete(id));
+    ops.push(tx.objectStore('logs').index('maskId').getAllKeys(id).then((ks) => Promise.all(ks.map((k) => tx.objectStore('logs').delete(k)))));
+  }
+  await Promise.all([...ops, tx.done]);
+}
 /** マスクを削除（その学習記録も削除。提案 C-12） */
 export async function deleteMask(id: string) {
   const d = await db();

@@ -22,6 +22,10 @@ export interface RectMask {
   h: number;
   createdAt: number;
   memo?: string;
+  /** 自動作成したマスクの印（まとめて削除用） */
+  auto?: boolean;
+  /** 改行をまたぐ語句を複数の四角で隠すときの組（学習では組ごとに表示・評価） */
+  group?: string;
 }
 // 将来 kind: 'text' を追加できるよう判別共用体にしておく
 export type Mask = RectMask;

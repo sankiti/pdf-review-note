@@ -1,5 +1,6 @@
-import { h, toast, promptText } from './ui';
-import { getDoc, getPdfBlob, putDoc, masksOf, putMask, deleteMask, reviewsOf, saveReview, undoReview, uid, kvGet, kvSet } from './db';
+import { h, toast, promptText, modal, confirmDanger } from './ui';
+import { autoMasks } from './auto';
+import { getDoc, getPdfBlob, putDoc, masksOf, putMask, putMasks, deleteMask, deleteMasks, reviewsOf, saveReview, undoReview, uid, kvGet, kvSet } from './db';
 import { openPdf, type PDFDoc } from './pdf';
 import { settings, updateSettings } from './settings';
 import { buildToc, debugLines, nativeLinks, type PageLink, type TocData } from './toc';
@@ -79,7 +80,8 @@ export async function mountViewer(root: HTMLElement, docId: string) {
   const reviews = new Map<string, ReviewRecord>((await reviewsOf(docId)).map((r) => [r.maskId, r]));
   let selectedId: string | null = null;
   let revealedId: string | null = null;
-  let lastUndo: { prev: ReviewRecord | null; maskId: string; logId: string } | null = null;
+  let lastUndo: { items: { prev: ReviewRecord | null; maskId: string; logId: string }[] } | null = null;
+  let curPage = 1;
 
   await putDoc({ ...doc, lastOpenedAt: Date.now() });
 
@@ -96,6 +98,7 @@ export async function mountViewer(root: HTMLElement, docId: string) {
   const pageInd = h('button', { class: 'page-ind', onclick: jumpToPage }, '');
   const backBtn = h('button', { class: 'back-btn', style: 'display:none', onclick: goBack }, '↩︎ 戻る');
   const tocBtn = h('button', { onclick: openToc }, '目次');
+  const autoBtn = h('button', { onclick: openAuto }, '自動');
   const content = h('div', { class: 'content' });
   const viewport = h('div', { class: 'viewport' }, content);
   const panel = h('div', { class: 'panel hidden' });
@@ -108,6 +111,7 @@ export async function mountViewer(root: HTMLElement, docId: string) {
         h('div', { class: 'title' }, doc.name),
         h('div', { class: 'seg' }, modeBtns.create, modeBtns.study),
         penBtn,
+        autoBtn,
         dueBtn,
         backBtn,
         tocBtn,
@@ -269,6 +273,7 @@ export async function mountViewer(root: HTMLElement, docId: string) {
     pumpRender();
     // ページ表示
     const cur = slots.find((s) => s.top + s.height >= mid) ?? slots[slots.length - 1];
+    curPage = cur.index;
     pageInd.textContent = `${cur.index} / ${slots.length}`;
     savePos();
   }
@@ -464,7 +469,8 @@ export async function mountViewer(root: HTMLElement, docId: string) {
     const cls = ['mask', `c-${colorOf(r)}`];
     if (mode === 'create') cls.push('editing');
     if (m.id === selectedId && mode === 'create') cls.push('selected');
-    if (m.id === revealedId && mode === 'study') cls.push('revealed');
+    if (mode === 'study' && revealedId && (m.id === revealedId || (m.group && m.group === masks.find((x) => x.id === revealedId)?.group))) cls.push('revealed');
+    if (m.auto) cls.push('auto');
     if (mode === 'study') {
       const target = !r || r.card.state === 0 || isDue(r);
       if ((dueOnly || settings().hideNotDue) && !target) cls.push('dim');
@@ -500,6 +506,7 @@ export async function mountViewer(root: HTMLElement, docId: string) {
     modeBtns.create.classList.toggle('on', mode === 'create');
     modeBtns.study.classList.toggle('on', mode === 'study');
     penBtn.style.display = mode === 'create' ? '' : 'none';
+    autoBtn.style.display = mode === 'create' ? '' : 'none';
     penBtn.classList.toggle('on', settings().penOnly);
     dueBtn.style.display = mode === 'study' ? '' : 'none';
     dueBtn.classList.toggle('on', dueOnly);
@@ -561,7 +568,7 @@ export async function mountViewer(root: HTMLElement, docId: string) {
     revealedId = m?.id ?? null;
     for (const mid of [prev, revealedId]) {
       const x = mid && masks.find((y) => y.id === mid);
-      if (x) renderMask(x);
+      if (x) groupOf(x).forEach(renderMask);
     }
     if (!m) return hidePanel();
     const r = reviews.get(m.id);
@@ -579,34 +586,130 @@ export async function mountViewer(root: HTMLElement, docId: string) {
       h('button', { class: 'grade close', onclick: () => reveal(null) }, h('span', { class: 'g-label' }, '閉じる'), h('span', { class: 'g-int' }, '評価しない')),
     );
   }
+  /** 改行をまたぐ語句は複数の四角を1組として扱う */
+  function groupOf(m: Mask): Mask[] {
+    return m.group ? masks.filter((x) => x.group === m.group) : [m];
+  }
   async function rate(m: Mask, grade: GradeValue) {
-    const prev = reviews.get(m.id) ?? null;
-    const card = prev?.card ?? newCard();
     const now = new Date();
-    const res = review(card, grade, now);
-    const rec: ReviewRecord = { maskId: m.id, docId, card: res.card };
-    const logId = uid();
-    const elapsedDays = card.lastReviewAt ? (now.getTime() - card.lastReviewAt.getTime()) / 86400000 : 0;
-    reviews.set(m.id, rec);
-    await saveReview(rec, { id: logId, maskId: m.id, docId, rating: grade, reviewedAt: now.getTime(), elapsedDays, revlog: res.revlog });
-    lastUndo = { prev, maskId: m.id, logId };
+    const items: { prev: ReviewRecord | null; maskId: string; logId: string }[] = [];
+    let nextDue = now;
+    const group = groupOf(m);
+    for (const x of group) {
+      const prev = reviews.get(x.id) ?? null;
+      const card = prev?.card ?? newCard();
+      const res = review(card, grade, now);
+      const rec: ReviewRecord = { maskId: x.id, docId, card: res.card };
+      const logId = uid();
+      const elapsedDays = card.lastReviewAt ? (now.getTime() - card.lastReviewAt.getTime()) / 86400000 : 0;
+      reviews.set(x.id, rec);
+      await saveReview(rec, { id: logId, maskId: x.id, docId, rating: grade, reviewedAt: now.getTime(), elapsedDays, revlog: res.revlog });
+      items.push({ prev, maskId: x.id, logId });
+      if (x.id === m.id) nextDue = res.card.dueAt;
+    }
+    const undo = { items };
+    lastUndo = undo;
     const fresh = await getDoc(docId);
     if (fresh) putDoc({ ...fresh, lastStudiedAt: now.getTime() });
     revealedId = null;
-    renderMask(m);
+    group.forEach(renderMask);
     hidePanel();
-    toast(`次回：${intervalLabel(res.card.dueAt, now)}後`, {
+    toast(`次回：${intervalLabel(nextDue, now)}後`, {
       label: '取り消し',
       run: async () => {
-        if (!lastUndo || lastUndo.maskId !== m.id) return;
-        const u = lastUndo;
+        if (lastUndo !== undo) return;
         lastUndo = null;
-        await undoReview(u.prev, u.maskId, u.logId);
-        if (u.prev) reviews.set(m.id, u.prev);
-        else reviews.delete(m.id);
-        renderMask(m);
+        for (const u of undo.items) {
+          await undoReview(u.prev, u.maskId, u.logId);
+          if (u.prev) reviews.set(u.maskId, u.prev);
+          else reviews.delete(u.maskId);
+        }
+        group.forEach(renderMask);
       },
     });
+  }
+
+  // ---------- 自動マスク ----------
+  async function openAuto() {
+    const tl = await kvGet<{ name: string; terms: string[] } | null>('terms');
+    const autoCount = () => masks.filter((m) => m.auto).length;
+    const last = (await kvGet<{ ratio: number; numbers: boolean; scope: string }>('autoOpts')) ?? { ratio: 20, numbers: true, scope: 'page' };
+    type R = { scope: 'page' | 'all'; ratio: number; numbers: boolean } | 'delete' | undefined;
+    const res = (await modal((close) => {
+      const ratio = h('input', { type: 'number', min: '1', max: '100', step: '1', value: String(last.ratio), style: 'width:5em' }) as HTMLInputElement;
+      const num = h('input', { type: 'checkbox' }) as HTMLInputElement;
+      num.checked = last.numbers;
+      const scopePage = h('input', { type: 'radio', name: 'scope' }) as HTMLInputElement;
+      const scopeAll = h('input', { type: 'radio', name: 'scope' }) as HTMLInputElement;
+      (last.scope === 'all' ? scopeAll : scopePage).checked = true;
+      const run = () => {
+        const r = Math.min(100, Math.max(1, Number(ratio.value) || 20));
+        close({ scope: scopeAll.checked ? 'all' : 'page', ratio: r, numbers: num.checked });
+      };
+      const n = autoCount();
+      return h('div', { class: 'auto-dlg' },
+        h('h3', {}, '自動でマスクを作る'),
+        h('p', {}, tl ? `語句リスト：${tl.terms.length}語（${tl.name}）` : '語句リストが未読み込みです（設定から読み込めます）。数字だけで作ります。'),
+        h('label', {}, scopePage, ` このページ（${curPage}ページ）`),
+        h('label', {}, scopeAll, ` 全ページ（${slots.length}ページ）`),
+        h('label', {}, '候補のうち ', ratio, ' % をランダムに隠す'),
+        h('label', {}, num, ' 数字（年・月・日・%・円など）も候補にする'),
+        h('p', {}, '既にあるマスクと重なる所は作りません。'),
+        h('div', { class: 'modal-actions' },
+          n ? h('button', { class: 'danger', onclick: () => close('delete') }, `自動マスクを全削除（${n}）`) : null,
+          h('button', { onclick: () => close(undefined) }, 'キャンセル'),
+          h('button', { class: 'primary', onclick: run }, '作成'),
+        ),
+      );
+    })) as R;
+    if (!res) return;
+    if (res === 'delete') {
+      const ids = masks.filter((m) => m.auto).map((m) => m.id);
+      if (!(await confirmDanger('自動マスクを全削除', `自動で作った${ids.length}個のマスクを、学習記録ごと削除します。手で作ったマスクは残ります。`))) return;
+      await deleteMasks(ids);
+      const set = new Set(ids);
+      masks = masks.filter((m) => !set.has(m.id));
+      ids.forEach((id) => { reviews.delete(id); removeMaskEl(id); });
+      select(null);
+      toast(`${ids.length}個削除しました`);
+      return;
+    }
+    if (!tl && !res.numbers) return toast('語句リストも数字もないので、候補がありません');
+    await kvSet('autoOpts', { ratio: res.ratio, numbers: res.numbers, scope: res.scope });
+    const pages = res.scope === 'all' ? slots.map((s) => s.index) : [curPage];
+    loading.textContent = '候補を探しています…';
+    loading.classList.add('busy');
+    root.querySelector('.viewer')?.append(loading);
+    try {
+      const out = await autoMasks(pdf, docId, {
+        pages,
+        ratio: res.ratio / 100,
+        terms: tl?.terms ?? [],
+        useNumbers: res.numbers,
+        existing: masks,
+        onProgress: (d, t) => { loading.textContent = `候補を探しています… ${d}/${t}ページ`; },
+      });
+      await putMasks(out.masks);
+      masks.push(...out.masks);
+      out.masks.forEach(renderMask);
+      const made = new Set(out.masks.map((m) => m.group ?? m.id)).size;
+      toast(`候補${out.candidates}件から${made}件を隠しました`, {
+        label: '元に戻す',
+        run: async () => {
+          const ids = out.masks.map((m) => m.id);
+          await deleteMasks(ids);
+          const set = new Set(ids);
+          masks = masks.filter((m) => !set.has(m.id));
+          ids.forEach(removeMaskEl);
+        },
+      }, 8000);
+    } catch (e) {
+      console.error(e);
+      toast('自動作成に失敗しました');
+    } finally {
+      loading.remove();
+      loading.classList.remove('busy');
+    }
   }
 
   // ---------- 入力（Pointer Events） ----------

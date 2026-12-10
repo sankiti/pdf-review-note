@@ -1,12 +1,14 @@
 import { h, toast, pickFile, fmtDate } from './ui';
 import { settings, updateSettings, defaultSettings, type Settings } from './settings';
 import { exportAll, importZip } from './backup';
-import { kvGet } from './db';
+import { kvGet, kvSet } from './db';
+import { parseTermList } from './auto';
 
 export function mountSettings(root: HTMLElement) {
   const persistEl = h('span', {}, '確認中…');
   const usageEl = h('span', {}, '');
   const exportEl = h('span', {}, '');
+  const termsEl = h('span', {}, '');
 
   const num = (key: keyof Settings, min: number, max: number, step: number) => {
     const input = h('input', { type: 'number', min, max, step, value: String(settings()[key]) });
@@ -80,6 +82,26 @@ export function mountSettings(root: HTMLElement) {
       ),
       h('p', { class: 'note' }, 'iPadではブラウザのデータが消える可能性があります。定期的に書き出して「ファイル」アプリ等に保存してください。'),
 
+      h('h2', {}, '自動マスク用の語句リスト'),
+      h('div', { class: 'row' }, h('div', {}, '読み込み済み'), termsEl),
+      h('div', { class: 'btns' },
+        h('button', {
+          onclick: async () => {
+            const [f] = await pickFile('.txt,text/plain');
+            if (!f) return;
+            const terms = parseTermList(await f.text());
+            if (!terms.length) return toast('語句が見つかりませんでした（1行に1語句のテキストファイル）');
+            await kvSet('terms', { name: f.name, terms, loadedAt: Date.now() });
+            toast(`${terms.length}語を読み込みました`);
+            refresh();
+          },
+        }, '語句リストを読み込む（.txt）'),
+        h('button', {
+          onclick: async () => { await kvSet('terms', null); toast('語句リストを削除しました'); refresh(); },
+        }, '削除'),
+      ),
+      h('p', { class: 'note' }, '1行に1語句のテキストファイル。# で始まる行は無視します。リストはこの端末内にだけ保存されます。'),
+
       h('h2', {}, 'マスク作成'),
       row('指で描く方法', touchDraw),
       row('止める時間（ミリ秒）', num('longPressMs', 150, 1000, 50), '「少し止めてから動かす」のとき。短いほど早く描画に切り替わります。'),
@@ -105,6 +127,8 @@ export function mountSettings(root: HTMLElement) {
   async function refresh() {
     const t = await kvGet<number>('lastExportAt');
     exportEl.textContent = t ? fmtDate(t) : 'なし';
+    const tl = await kvGet<{ name: string; terms: string[] } | null>('terms');
+    termsEl.textContent = tl ? `${tl.terms.length}語（${tl.name}）` : 'なし';
     if (navigator.storage?.persisted) {
       persistEl.textContent = (await navigator.storage.persisted()) ? '有効' : '未許可（ホーム画面から開くと許可されやすくなります）';
     } else persistEl.textContent = '非対応';
