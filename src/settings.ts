@@ -17,6 +17,10 @@ export interface Settings {
   yellowR: number;
   /** 作成モードでペンだけで描く（指はスクロール/ズーム）。Pencilありの場合の手のひら対策 */
   penOnly: boolean;
+  /** 作成モードで指で描く方法：'longpress'＝少し止めてから動かすと描画（すぐ動かせばスクロール）／'immediate'＝1本指は常に描画・2本指でスクロール */
+  touchDraw: 'longpress' | 'immediate';
+  /** 長押しと判定するまでの時間（ミリ秒） */
+  longPressMs: number;
   /** 学習モードで期限前のマスクを薄く表示する（仮決定 B-7） */
   hideNotDue: boolean;
 }
@@ -29,6 +33,8 @@ export const defaultSettings: Settings = {
   greenR: 0.9,
   yellowR: 0.8,
   penOnly: false,
+  touchDraw: 'longpress',
+  longPressMs: 300,
   hideNotDue: false,
 };
 

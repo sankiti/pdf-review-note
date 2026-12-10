@@ -47,6 +47,7 @@ interface Pt {
 type Gesture =
   | { kind: 'none' }
   | { kind: 'press'; id: number; page: number; nx: number; ny: number; canDraw: boolean }
+  | { kind: 'hold'; id: number; page: number; nx: number; ny: number; timer: number }
   | { kind: 'draw'; id: number; page: number; nx: number; ny: number; el: HTMLDivElement }
   | { kind: 'edit'; id: number; mask: Mask; handle: Handle; nx: number; ny: number; orig: Mask }
   | { kind: 'pan'; id: number; lastX: number; lastY: number; tapCandidate: boolean }
@@ -533,6 +534,7 @@ export async function mountViewer(root: HTMLElement, docId: string) {
   }
 
   function cancelDraw() {
+    if (g.kind === 'hold') clearTimeout(g.timer);
     if (g.kind === 'draw') g.el.remove();
     if (g.kind === 'edit') {
       Object.assign(g.mask, g.orig);
@@ -549,7 +551,7 @@ export async function mountViewer(root: HTMLElement, docId: string) {
 
     // 2本目の指 → ピンチ/2本指スクロールへ（描画中なら取り消し）
     if (e.pointerType === 'touch' && touchIds().length >= 2) {
-      if (g.kind === 'draw' || g.kind === 'edit') cancelDraw();
+      if (g.kind === 'draw' || g.kind === 'edit' || g.kind === 'hold') cancelDraw();
       if (g.kind !== 'pinch') startPinch();
       return;
     }
@@ -572,6 +574,20 @@ export async function mountViewer(root: HTMLElement, docId: string) {
       }
       if (s) {
         const { nx, ny } = norm(s, c.x, c.y);
+        if (e.pointerType === 'touch' && settings().touchDraw === 'longpress') {
+          // 指：すぐ動かせばスクロール、少し止めてから動かすと描画
+          const id = e.pointerId, page = s.index;
+          const timer = window.setTimeout(() => {
+            if (g.kind !== 'hold' || g.id !== id) return;
+            const el = h('div', { class: 'mask drawing armed' });
+            slots[page - 1].maskLayer.append(el);
+            placeMask(el, { x: nx, y: ny, w: 0, h: 0 });
+            g = { kind: 'draw', id, page, nx, ny, el };
+          }, settings().longPressMs);
+          g = { kind: 'hold', id, page, nx, ny, timer };
+          lastMoves = [{ t: performance.now(), x: e.clientX, y: e.clientY }];
+          return;
+        }
         g = { kind: 'press', id: e.pointerId, page: s.index, nx, ny, canDraw: true };
         return;
       }
@@ -614,6 +630,20 @@ export async function mountViewer(root: HTMLElement, docId: string) {
         const now = performance.now();
         lastMoves.push({ t: now, x: e.clientX, y: e.clientY });
         while (lastMoves.length > 2 && now - lastMoves[0].t > 100) lastMoves.shift();
+        applyTransform();
+        return;
+      }
+      case 'hold': {
+        if (e.pointerId !== g.id) return;
+        if (Math.hypot(e.clientX - p.startX, e.clientY - p.startY) <= TAP_SLOP) return;
+        // 止まらずに動いた → スクロール
+        clearTimeout(g.timer);
+        g = { kind: 'pan', id: g.id, lastX: p.startX, lastY: p.startY, tapCandidate: false };
+        tx += e.clientX - g.lastX;
+        ty += e.clientY - g.lastY;
+        g.lastX = e.clientX;
+        g.lastY = e.clientY;
+        lastMoves.push({ t: performance.now(), x: e.clientX, y: e.clientY });
         applyTransform();
         return;
       }
@@ -702,6 +732,13 @@ export async function mountViewer(root: HTMLElement, docId: string) {
           const dt = b.t - a.t;
           if (dt > 0 && performance.now() - b.t < 80) startInertia((b.x - a.x) / dt, (b.y - a.y) / dt);
         }
+        return;
+      }
+      case 'hold': {
+        if (e.pointerId !== g.id) return;
+        clearTimeout(g.timer);
+        g = { kind: 'none' };
+        if (!cancelled) onTap(e.clientX, e.clientY);
         return;
       }
       case 'press': {
@@ -796,6 +833,10 @@ export async function mountViewer(root: HTMLElement, docId: string) {
   syncToolbar();
   applyTransform();
   ro.observe(viewport);
+  if (mode === 'create' && navigator.maxTouchPoints > 0 && settings().touchDraw === 'longpress' && !sessionStorage.getItem('hintShown')) {
+    sessionStorage.setItem('hintShown', '1');
+    toast('指で描くとき：少し止めてから動かすと四角を描けます（すぐ動かすとスクロール）', undefined, 5000);
+  }
 
   return () => {
     disposed = true;

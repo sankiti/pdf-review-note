@@ -33,6 +33,13 @@ export function mountSettings(root: HTMLElement) {
   colorMode.value = settings().colorMode;
   colorMode.addEventListener('change', () => updateSettings({ colorMode: colorMode.value as Settings['colorMode'] }));
 
+  const touchDraw = h('select', {},
+    h('option', { value: 'longpress' }, '少し止めてから動かす（すぐ動かすとスクロール）'),
+    h('option', { value: 'immediate' }, 'すぐ描く（スクロールは2本指）'),
+  );
+  touchDraw.value = settings().touchDraw;
+  touchDraw.addEventListener('change', () => updateSettings({ touchDraw: touchDraw.value as Settings['touchDraw'] }));
+
   const row = (label: string, control: Node, note?: string) =>
     h('label', { class: 'row' }, h('div', {}, h('div', {}, label), note ? h('div', { class: 'note' }, note) : null), control);
 
@@ -74,6 +81,8 @@ export function mountSettings(root: HTMLElement) {
       h('p', { class: 'note' }, 'iPadではブラウザのデータが消える可能性があります。定期的に書き出して「ファイル」アプリ等に保存してください。'),
 
       h('h2', {}, 'マスク作成'),
+      row('指で描く方法', touchDraw),
+      row('止める時間（ミリ秒）', num('longPressMs', 150, 1000, 50), '「少し止めてから動かす」のとき。短いほど早く描画に切り替わります。'),
       row('ペンのみで描く', check('penOnly'), 'Apple Pencil使用時に推奨。指はスクロール・ズーム専用になり、手のひらでマスクが作られません。'),
 
       h('h2', {}, '学習（仮の設定：仕様確定後に見直し）'),
