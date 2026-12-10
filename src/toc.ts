@@ -168,8 +168,11 @@ async function resolvePages(
   const isHeadingPage = async (n: number, e: { code: string; title: string }) => {
     if (n < 1 || n > pdf.numPages) return false;
     const lines = await lineOf(n);
-    const key = compact(e.code + e.title).slice(0, e.code.length + 3);
-    if (!lines.some((l) => l.startsWith(key))) return false;
+    const code = compact(e.code);
+    const tp = compact(e.title).slice(0, 3);
+    // 見出しの番号と題名が同じ行、または番号の行の前後に題名の行がある
+    const ok = lines.some((l, i) => l.startsWith(code + tp) || (l.startsWith(code) && (lines[i + 1]?.startsWith(tp) || lines[i - 1]?.startsWith(tp) || l.includes(tp))));
+    if (!ok) return false;
     const codes = new Set(lines.map((l) => l.match(codesRe)?.[1]).filter(Boolean));
     return codes.size < 3;
   };
@@ -180,6 +183,15 @@ async function resolvePages(
       if (await isHeadingPage(n, e)) { offset = n - e.printed; break; }
     }
     if (offset !== null) break;
+  }
+  // 見出しで見つからなければ、ページ下の「－1－」のような印刷ページ番号から求める
+  if (offset === null) {
+    for (let n = lastToc + 1; n <= Math.min(pdf.numPages, lastToc + 60) && offset === null; n++) {
+      for (const l of await lineOf(n)) {
+        const m = l.match(/(?:^|[^\d])-(\d+)-(?:[^\d]|$)/);
+        if (m) { offset = n - Number(m[1]); break; }
+      }
+    }
   }
   if (offset === null) return out;
   let i = 0;
@@ -201,8 +213,23 @@ async function fromText(pdf: PDFDoc, onProgress?: (msg: string) => void): Promis
   const head = Math.min(pdf.numPages, 20);
   const entries: { code: string; title: string; printed: number; tocPage: number; line: Line }[] = [];
   for (let n = 1; n <= head; n++) {
-    for (const line of await pageLines(pdf, n)) {
-      const m = z2h(line.text).match(TOC_LINE);
+    const lines = await pageLines(pdf, n);
+    for (let i = 0; i < lines.length; i++) {
+      let line = lines[i];
+      let t = z2h(line.text);
+      // 「6-7 有価証券の…」と「…… 62」が別の行として読まれる場合は1行にまとめる
+      for (let k = 0; k < 2 && /^\d+-\d+\s*\S/.test(t) && !TOC_LINE.test(t) && lines[i + 1]; k++) {
+        const next = lines[i + 1];
+        const nt = z2h(next.text);
+        if (/^[\s·\.]*\d+$/.test(nt) || /^[\s·\.]{2,}[\s·\.\d]*$/.test(nt)) {
+          const x0 = Math.min(line.x, next.x), y0 = Math.min(line.y, next.y);
+          const x1 = Math.max(line.x + line.w, next.x + next.w), y1 = Math.max(line.y + line.h, next.y + next.h);
+          line = { text: `${t} ${nt}`, x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+          t = z2h(line.text);
+          i++;
+        } else break;
+      }
+      const m = t.match(TOC_LINE);
       if (m) entries.push({ code: m[1], title: m[2].trim(), printed: Number(m[3]), tocPage: n, line });
     }
   }
@@ -223,11 +250,11 @@ async function fromText(pdf: PDFDoc, onProgress?: (msg: string) => void): Promis
 }
 
 export async function buildToc(pdf: PDFDoc, docId: string, onProgress?: (msg: string) => void): Promise<TocData> {
-  const cached = await kvGet<TocData>(`toc4:${docId}`);
+  const cached = await kvGet<TocData>(`toc6:${docId}`);
   if (cached) return cached;
   const outline = await fromOutline(pdf);
   const toc = outline ? { entries: outline, links: [] } : await fromText(pdf, onProgress);
-  await kvSet(`toc4:${docId}`, toc);
+  await kvSet(`toc6:${docId}`, toc);
   return toc;
 }
 
