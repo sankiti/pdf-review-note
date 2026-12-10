@@ -25,9 +25,9 @@ export function parseTermList(text: string): string[] {
 }
 
 // 単位つきの数字（条文番号や (1) ① などの番号は対象外）
-const NUMBER_RE = /\d+(?:分の\d+|年|月|日|か月|ヶ月|箇月|%|円|万円|億円|倍|人|回|期)(?:以内|以上|以下|未満|超|前|後)?(?:\d+日)?/g;
+const NUMBER_RE = /(?:平成|令和)?\d+(?:[,.]\d+)*(?:分の\d+|年|月|日|か月|ヶ月|箇月|%|円|万円|億円|倍|人|回|期)(?:\d+月)?(?:\d+日)?(?:以内|以上|以下|未満|超|以前|以後|前|後)?/g;
 // 透かし・柱・ページ番号など、隠さない行
-const SKIP_LINE = /会員番号|氏名|Copyright|ランク[ＡＢＣABC]|重要度/;
+const SKIP_LINE = /会員番号|^\s*氏名|Copyright|ランク[ＡＢＣABC]|重要度/;
 
 interface Glyph {
   ch: string;
