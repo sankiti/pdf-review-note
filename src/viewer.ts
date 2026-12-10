@@ -2,6 +2,7 @@ import { h, toast, promptText } from './ui';
 import { getDoc, getPdfBlob, putDoc, masksOf, putMask, deleteMask, reviewsOf, saveReview, undoReview, uid, kvGet, kvSet } from './db';
 import { openPdf, type PDFDoc } from './pdf';
 import { settings, updateSettings } from './settings';
+import { buildToc, nativeLinks, type PageLink, type TocData } from './toc';
 import { GRADES, colorOf, isDue, newCard, previewDue, review, intervalLabel, type GradeValue } from './srs';
 import type { Mask, ReviewRecord } from './types';
 
@@ -32,6 +33,9 @@ interface PageSlot {
   canvas: HTMLCanvasElement;
   maskLayer: HTMLDivElement;
   renderedScale: number; // 0 = 未描画
+  linkLayer: HTMLDivElement;
+  links: PageLink[];
+  nativeLoaded: boolean;
   task: { cancel(): void } | null;
 }
 
@@ -90,6 +94,8 @@ export async function mountViewer(root: HTMLElement, docId: string) {
     onclick: async () => { await updateSettings({ penOnly: !settings().penOnly }); syncToolbar(); },
   }, 'ペンのみ');
   const pageInd = h('button', { class: 'page-ind', onclick: jumpToPage }, '');
+  const backBtn = h('button', { class: 'back-btn', style: 'display:none', onclick: goBack }, '↩︎ 戻る');
+  const tocBtn = h('button', { onclick: openToc }, '目次');
   const content = h('div', { class: 'content' });
   const viewport = h('div', { class: 'viewport' }, content);
   const panel = h('div', { class: 'panel hidden' });
@@ -103,6 +109,8 @@ export async function mountViewer(root: HTMLElement, docId: string) {
         h('div', { class: 'seg' }, modeBtns.create, modeBtns.study),
         penBtn,
         dueBtn,
+        backBtn,
+        tocBtn,
         pageInd,
       ),
       viewport,
@@ -145,11 +153,12 @@ export async function mountViewer(root: HTMLElement, docId: string) {
   let contentH = 0;
   const slots: PageSlot[] = sizes.map(([w, hgt], i) => {
     const canvas = h('canvas', { width: 0, height: 0 });
+    const linkLayer = h('div', { class: 'link-layer' });
     const maskLayer = h('div', { class: 'mask-layer' });
-    const el = h('div', { class: 'page' }, canvas, maskLayer);
+    const el = h('div', { class: 'page' }, canvas, linkLayer, maskLayer);
     el.dataset.page = String(i + 1);
     content.append(el);
-    return { index: i + 1, w, h: hgt, top: 0, height: 0, el, canvas, maskLayer, renderedScale: 0, task: null };
+    return { index: i + 1, w, h: hgt, top: 0, height: 0, el, canvas, maskLayer, linkLayer, links: [], nativeLoaded: false, renderedScale: 0, task: null };
   });
 
   function layout() {
@@ -291,6 +300,10 @@ export async function mountViewer(root: HTMLElement, docId: string) {
         s.canvas.width = s.canvas.height = 0;
         s.canvas = c;
         s.renderedScale = want;
+        if (!s.nativeLoaded) {
+          s.nativeLoaded = true;
+          nativeLinks(pdf, s.index).then((ls) => addLinks(ls)).catch(() => {});
+        }
       } catch (e) {
         if ((e as Error)?.name !== 'RenderingCancelledException') console.error(e);
       }
@@ -311,9 +324,86 @@ export async function mountViewer(root: HTMLElement, docId: string) {
     promptText(`ページへ移動（1〜${slots.length}）`, '').then((v) => {
       const n = Number(v);
       if (!n || n < 1 || n > slots.length) return;
-      ty = -slots[n - 1].top * scale + MARGIN;
-      applyTransform();
+      goPage(n);
     });
+  }
+
+  // ---------- ページ移動・戻る・目次 ----------
+  const history: { ty: number; scale: number; tx: number }[] = [];
+  function goPage(n: number) {
+    history.push({ ty, scale, tx });
+    if (history.length > 30) history.shift();
+    backBtn.style.display = '';
+    cancelAnimationFrame(inertia);
+    ty = -slots[n - 1].top * scale + MARGIN;
+    applyTransform();
+  }
+  function goBack() {
+    const p = history.pop();
+    if (p) {
+      ({ ty, scale, tx } = p);
+      applyTransform();
+      scheduleHiRes();
+    }
+    if (!history.length) backBtn.style.display = 'none';
+  }
+  function addLinks(ls: PageLink[]) {
+    for (const l of ls) {
+      const s = slots[l.page - 1];
+      if (!s || s.links.some((o) => Math.abs(o.x - l.x) < 0.005 && Math.abs(o.y - l.y) < 0.005)) continue;
+      s.links.push(l);
+      const el = h('div', { class: 'link' });
+      placeMask(el, l);
+      s.linkLayer.append(el);
+    }
+  }
+  function linkAt(page: number, nx: number, ny: number) {
+    const pad = 0.004;
+    return slots[page - 1].links.find((l) => nx >= l.x - pad && nx <= l.x + l.w + pad && ny >= l.y - pad && ny <= l.y + l.h + pad) ?? null;
+  }
+  let tocData: TocData | null = null;
+  let tocPromise: Promise<TocData> | null = null;
+  function ensureToc() {
+    if (!tocPromise) {
+      tocPromise = buildToc(pdf, docId).then((t) => {
+        tocData = t;
+        addLinks(t.links);
+        return t;
+      });
+    }
+    return tocPromise;
+  }
+  async function openToc() {
+    const back = h('div', { class: 'toc-back', onpointerdown: (e: Event) => { if (e.target === back) back.remove(); } });
+    const list = h('div', { class: 'toc-list' }, h('p', { class: 'note' }, '目次を作成中…（初回のみ時間がかかります）'));
+    const box = h('div', { class: 'toc-panel' },
+      h('div', { class: 'toc-head' }, h('b', {}, '目次'), h('div', { class: 'spacer' }), h('button', { onclick: () => back.remove() }, '閉じる')),
+      list,
+    );
+    back.append(box);
+    document.body.append(back);
+    const t = tocData ?? (await ensureToc());
+    if (!t.entries.length) {
+      list.replaceChildren(h('p', { class: 'note' }, 'このPDFからは目次を読み取れませんでした。ページ番号ボタンから移動できます。'));
+      return;
+    }
+    const mid = (-ty + vh / 2) / scale;
+    const curPage = (slots.find((s) => s.top + s.height >= mid) ?? slots[0]).index;
+    let currentEl: HTMLElement | null = null;
+    list.replaceChildren(
+      ...t.entries.map((e, i) => {
+        const next = t.entries.slice(i + 1).find((x) => x.page !== null);
+        const el = h('button', {
+          class: 'toc-item' + (e.page === null ? ' disabled' : ''),
+          style: `padding-left:${12 + e.level * 16}px`,
+          disabled: e.page === null,
+          onclick: () => { back.remove(); if (e.page) goPage(e.page); },
+        }, h('span', {}, e.title), h('span', { class: 'toc-page' }, e.page ? `p.${e.page}` : '—'));
+        if (e.page !== null && e.page <= curPage && (!next || next.page! > curPage)) { el.classList.add('current'); currentEl = el; }
+        return el;
+      }),
+    );
+    (currentEl as HTMLElement | null)?.scrollIntoView({ block: 'center' });
   }
 
   // ---------- 座標変換・当たり判定 ----------
@@ -781,6 +871,13 @@ export async function mountViewer(root: HTMLElement, docId: string) {
     const s = pageAt(c.x, c.y);
     const n = s ? norm(s, c.x, c.y) : null;
     const m = s && n ? maskAt(s.index, n.nx, n.ny) : null;
+    // マスク以外の場所でリンク（目次の行など）をタップ → 移動
+    const link = !m && s && n ? linkAt(s.index, n.nx, n.ny) : null;
+    if (link && !(mode === 'create' && selectedId)) {
+      reveal(null);
+      goPage(link.target);
+      return;
+    }
     if (mode === 'create') {
       select(m && m.id !== selectedId ? m.id : m ? selectedId : null);
     } else {
@@ -833,6 +930,8 @@ export async function mountViewer(root: HTMLElement, docId: string) {
   syncToolbar();
   applyTransform();
   ro.observe(viewport);
+  // 目次はバックグラウンドで作っておく（目次ページの行タップ用）
+  setTimeout(() => { if (!disposed) ensureToc().catch((e) => console.error(e)); }, 1500);
   if (mode === 'create' && navigator.maxTouchPoints > 0 && settings().touchDraw === 'longpress' && !sessionStorage.getItem('hintShown')) {
     sessionStorage.setItem('hintShown', '1');
     toast('指で描くとき：少し止めてから動かすと四角を描けます（すぐ動かすとスクロール）', undefined, 5000);

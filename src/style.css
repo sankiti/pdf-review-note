@@ -131,3 +131,22 @@ input[type='search'], input[type='text'], input[type='number'], select {
 .modal p { white-space: pre-line; color: var(--muted); }
 .modal input { width: 100%; }
 .modal-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 14px; flex-wrap: wrap; }
+
+/* リンク・目次 */
+.link-layer { position: absolute; inset: 0; pointer-events: none; }
+.link { position: absolute; border-bottom: 1px solid rgba(31, 58, 95, 0.25); }
+.toc-back { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.25); z-index: 30; }
+.toc-panel {
+  position: absolute; top: 0; right: 0; bottom: 0; width: min(420px, 92vw); background: #fff;
+  display: flex; flex-direction: column; padding-top: var(--safe-top); box-shadow: -2px 0 12px rgba(0,0,0,0.15);
+}
+.toc-head { display: flex; align-items: center; padding: 8px 12px; border-bottom: 1px solid var(--line); }
+.toc-list { flex: 1; overflow: auto; -webkit-overflow-scrolling: touch; padding-bottom: var(--safe-bottom); }
+.toc-list .note { padding: 12px; }
+.toc-item {
+  display: flex; width: 100%; justify-content: space-between; gap: 8px; text-align: left;
+  border: none; border-bottom: 1px solid #eef0f3; border-radius: 0; padding: 12px; background: #fff;
+}
+.toc-item.current { background: #eef4ff; font-weight: 600; }
+.toc-item.disabled { color: var(--muted); }
+.toc-page { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }

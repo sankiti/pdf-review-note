@@ -1,0 +1,177 @@
+import type { PDFDoc } from './pdf';
+import { kvGet, kvSet } from './db';
+
+/*
+ * 目次（ジャンプ先一覧）を作る。
+ * 1. PDFにしおり（アウトライン）があればそれを使う。
+ * 2. なければ、先頭ページから「１－２ 事業年度 ……… ４」形式の行を読み取り、
+ *    本文中で同じ見出しが出てくるPDFページを探して対応づける。
+ */
+export interface TocEntry {
+  title: string;
+  page: number | null; // PDFのページ番号（1始まり）。見つからなければ null
+  level: number;
+}
+/** ページ上のタップ領域（正規化座標）→ 移動先ページ */
+export interface PageLink {
+  page: number;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  target: number;
+}
+export interface TocData {
+  entries: TocEntry[];
+  links: PageLink[]; // 目次ページの各行
+}
+interface Line {
+  text: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+const z2h = (s: string) =>
+  s.replace(/[０-９]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0))
+    .replace(/[－ー―‐−]/g, '-')
+    .replace(/\s+/g, ' ')
+    .trim();
+type VP = { convertToViewportPoint(x: number, y: number): number[] };
+/** PDF座標の矩形を画面座標の [x0,y0,x1,y1] に（回転も考慮） */
+function toViewRect(vp: VP, r: number[]) {
+  const a = vp.convertToViewportPoint(r[0], r[1]);
+  const b = vp.convertToViewportPoint(r[2], r[3]);
+  return [a[0], a[1], b[0], b[1]];
+}
+const compact = (s: string) => z2h(s).replace(/\s/g, '');
+
+/** ページの文字を行ごとにまとめる（位置は正規化座標） */
+async function pageLines(pdf: PDFDoc, n: number): Promise<Line[]> {
+  const page = await pdf.getPage(n);
+  const vp = page.getViewport({ scale: 1 });
+  const tc = await page.getTextContent();
+  const rows: { y: number; x: number; s: string; r: number[] }[] = [];
+  for (const it of tc.items) {
+    if (!('str' in it) || !it.str.trim()) continue;
+    const [x, y] = [it.transform[4], it.transform[5]];
+    const hh = it.height || Math.abs(it.transform[3]);
+    const r = toViewRect(vp, [x, y, x + it.width, y + hh]);
+    rows.push({ y: Math.round(y), x, s: it.str, r: [Math.min(r[0], r[2]), Math.min(r[1], r[3]), Math.max(r[0], r[2]), Math.max(r[1], r[3])] });
+  }
+  rows.sort((a, b) => b.y - a.y || a.x - b.x);
+  const lines: Line[] = [];
+  let curY = NaN;
+  let cur: typeof rows = [];
+  const flush = () => {
+    if (cur.length) {
+      cur.sort((a, b) => a.x - b.x);
+      const x0 = Math.min(...cur.map((c) => c.r[0])), y0 = Math.min(...cur.map((c) => c.r[1]));
+      const x1 = Math.max(...cur.map((c) => c.r[2])), y1 = Math.max(...cur.map((c) => c.r[3]));
+      const x = Math.max(0, x0 / vp.width), y = Math.max(0, y0 / vp.height);
+      lines.push({ text: cur.map((r) => r.s).join(''), x, y, w: Math.min(1 - x, (x1 - x0) / vp.width), h: Math.min(1 - y, (y1 - y0) / vp.height) });
+    }
+    cur = [];
+  };
+  for (const r of rows) {
+    if (Number.isNaN(curY) || Math.abs(r.y - curY) > 3) {
+      flush();
+      curY = r.y;
+    }
+    cur.push(r);
+  }
+  flush();
+  return lines;
+}
+
+const TOC_LINE = /^(\d+-\d+)\s*(.+?)[\s·・…\.．]{2,}(\d+)$/;
+
+async function fromOutline(pdf: PDFDoc): Promise<TocEntry[] | null> {
+  const outline = await pdf.getOutline();
+  if (!outline?.length) return null;
+  const out: TocEntry[] = [];
+  const walk = async (items: typeof outline, level: number) => {
+    for (const it of items) {
+      let page: number | null = null;
+      try {
+        const dest = typeof it.dest === 'string' ? await pdf.getDestination(it.dest) : it.dest;
+        if (dest?.[0]) page = (await pdf.getPageIndex(dest[0] as never)) + 1;
+      } catch {
+        page = null;
+      }
+      out.push({ title: it.title, page, level });
+      if (it.items?.length) await walk(it.items, level + 1);
+    }
+  };
+  await walk(outline, 0);
+  return out;
+}
+
+async function fromText(pdf: PDFDoc, onProgress?: (msg: string) => void): Promise<TocData> {
+  // 目次は先頭付近にある前提（最大20ページ）
+  const head = Math.min(pdf.numPages, 20);
+  const entries: { code: string; title: string; printed: number; tocPage: number; line: Line }[] = [];
+  for (let n = 1; n <= head; n++) {
+    for (const line of await pageLines(pdf, n)) {
+      const m = z2h(line.text).match(TOC_LINE);
+      if (m) entries.push({ code: m[1], title: m[2].trim(), printed: Number(m[3]), tocPage: n, line });
+    }
+  }
+  if (!entries.length) return { entries: [], links: [] };
+  const lastToc = Math.max(...entries.map((e) => e.tocPage));
+
+  // 本文で見出しを探す
+  const found = new Map<string, number>();
+  for (let n = lastToc + 1; n <= pdf.numPages; n++) {
+    if (n % 10 === 0) onProgress?.(`目次を作成中… ${n}/${pdf.numPages}`);
+    const lines = (await pageLines(pdf, n)).map((l) => compact(l.text));
+    for (const e of entries) {
+      if (found.has(e.code)) continue;
+      const key = compact(e.code + e.title).slice(0, e.code.length + 4);
+      if (lines.some((l) => l.startsWith(key) || l.includes(key))) found.set(e.code, n);
+    }
+    if (found.size === entries.length) break;
+  }
+  // 見つからなかったものは、印刷ページ番号とのずれ（中央値）で推定
+  const diffs = entries.filter((e) => found.has(e.code)).map((e) => found.get(e.code)! - e.printed).sort((a, b) => a - b);
+  const offset = diffs.length ? diffs[Math.floor(diffs.length / 2)] : null;
+  const out: TocData = { entries: [], links: [] };
+  for (const e of entries) {
+    let page = found.get(e.code) ?? (offset !== null ? e.printed + offset : null);
+    if (page !== null && (page < 1 || page > pdf.numPages)) page = null;
+    out.entries.push({ title: `${e.code} ${e.title}`, page, level: 0 });
+    if (page !== null) out.links.push({ page: e.tocPage, x: e.line.x, y: e.line.y, w: e.line.w, h: e.line.h, target: page });
+  }
+  return out;
+}
+
+export async function buildToc(pdf: PDFDoc, docId: string, onProgress?: (msg: string) => void): Promise<TocData> {
+  const cached = await kvGet<TocData>(`toc2:${docId}`);
+  if (cached) return cached;
+  const outline = await fromOutline(pdf);
+  const toc = outline ? { entries: outline, links: [] } : await fromText(pdf, onProgress);
+  await kvSet(`toc2:${docId}`, toc);
+  return toc;
+}
+
+/** PDF内に元からあるリンク（ページ内リンク）を読む */
+export async function nativeLinks(pdf: PDFDoc, n: number): Promise<PageLink[]> {
+  const page = await pdf.getPage(n);
+  const vp = page.getViewport({ scale: 1 });
+  const out: PageLink[] = [];
+  for (const a of await page.getAnnotations()) {
+    if (a.subtype !== 'Link' || !a.dest) continue;
+    try {
+      const dest = typeof a.dest === 'string' ? await pdf.getDestination(a.dest) : a.dest;
+      if (!dest?.[0]) continue;
+      const target = typeof dest[0] === 'number' ? dest[0] + 1 : (await pdf.getPageIndex(dest[0])) + 1;
+      const r = toViewRect(vp, a.rect);
+      const x0 = Math.min(r[0], r[2]), y0 = Math.min(r[1], r[3]);
+      out.push({ page: n, x: x0 / vp.width, y: y0 / vp.height, w: Math.abs(r[2] - r[0]) / vp.width, h: Math.abs(r[3] - r[1]) / vp.height, target });
+    } catch {
+      /* 解決できないリンクは無視 */
+    }
+  }
+  return out;
+}
