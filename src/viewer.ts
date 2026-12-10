@@ -2,7 +2,7 @@ import { h, toast, promptText } from './ui';
 import { getDoc, getPdfBlob, putDoc, masksOf, putMask, deleteMask, reviewsOf, saveReview, undoReview, uid, kvGet, kvSet } from './db';
 import { openPdf, type PDFDoc } from './pdf';
 import { settings, updateSettings } from './settings';
-import { buildToc, nativeLinks, type PageLink, type TocData } from './toc';
+import { buildToc, debugLines, nativeLinks, type PageLink, type TocData } from './toc';
 import { GRADES, colorOf, isDue, newCard, previewDue, review, intervalLabel, type GradeValue } from './srs';
 import type { Mask, ReviewRecord } from './types';
 
@@ -383,12 +383,20 @@ export async function mountViewer(root: HTMLElement, docId: string) {
     back.append(box);
     document.body.append(back);
     const t = tocData ?? (await ensureToc());
-    if (!t.entries.length) {
-      list.replaceChildren(h('p', { class: 'note' }, 'このPDFからは目次を読み取れませんでした。ページ番号ボタンから移動できます。'));
-      return;
-    }
     const mid = (-ty + vh / 2) / scale;
     const curPage = (slots.find((s) => s.top + s.height >= mid) ?? slots[0]).index;
+    // 診断：今のページから読み取れた文字を表示（目次がうまく作れないときの確認用）
+    const diag = h('button', {
+      class: 'toc-diag',
+      onclick: async () => {
+        const lines = await debugLines(pdf, curPage);
+        list.replaceChildren(h('pre', { class: 'diag' }, `${curPage}ページから読み取った文字（${lines.length}行）\n` + lines.slice(0, 40).join('\n')));
+      },
+    }, '読み取り確認（このページ）');
+    if (!t.entries.length) {
+      list.replaceChildren(h('p', { class: 'note' }, 'このPDFからは目次を読み取れませんでした。ページ番号ボタンから移動できます。'), diag);
+      return;
+    }
     let currentEl: HTMLElement | null = null;
     list.replaceChildren(
       ...t.entries.map((e, i) => {
@@ -403,6 +411,7 @@ export async function mountViewer(root: HTMLElement, docId: string) {
         return el;
       }),
     );
+    list.append(diag);
     (currentEl as HTMLElement | null)?.scrollIntoView({ block: 'center' });
   }
 

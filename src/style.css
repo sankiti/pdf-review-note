@@ -150,3 +150,5 @@ input[type='search'], input[type='text'], input[type='number'], select {
 .toc-item.current { background: #eef4ff; font-weight: 600; }
 .toc-item.disabled { color: var(--muted); }
 .toc-page { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.toc-diag { margin: 12px; font-size: 13px; }
+.diag { white-space: pre-wrap; font-size: 12px; padding: 12px; margin: 0; }

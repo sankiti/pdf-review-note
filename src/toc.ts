@@ -35,7 +35,9 @@ interface Line {
 
 const z2h = (s: string) =>
   s.replace(/[０-９]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0))
-    .replace(/[－ー―‐−]/g, '-')
+    .replace(/[－ー―‐−—–ｰ\u0335\u0336\u2500\u2501]/g, '-')
+    .replace(/[‥⋯∙•・．…·]/g, '·')
+    .replace(/(\d)\s*-\s*(\d)/g, '$1-$2')
     .replace(/\s+/g, ' ')
     .trim();
 type VP = { convertToViewportPoint(x: number, y: number): number[] };
@@ -100,8 +102,13 @@ async function pageLines(pdf: PDFDoc, n: number): Promise<Line[]> {
   return out;
 }
 
-const TOC_LINE = /^(\d+-\d+)\s*(.+?)[\s·・…\.．]{2,}(\d+)$/;
-const TOC_LINE_G = /(\d+-\d+)\s*(.+?)[\s·・…\.．]{2,}(\d+)\s+\d+-\d+/;
+const TOC_LINE = /^(\d+-\d+)\s*(.+?)[\s·\.]{2,}(\d+)$/;
+const TOC_LINE_G = /(\d+-\d+)\s*(.+?)[\s·\.]{2,}(\d+)\s+\d+-\d+/;
+
+/** 診断用：ページから読み取った行（正規化後） */
+export async function debugLines(pdf: PDFDoc, n: number) {
+  return (await pageLines(pdf, n)).map((l) => z2h(l.text));
+}
 
 async function fromOutline(pdf: PDFDoc): Promise<TocEntry[] | null> {
   const outline = await pdf.getOutline();
@@ -216,11 +223,11 @@ async function fromText(pdf: PDFDoc, onProgress?: (msg: string) => void): Promis
 }
 
 export async function buildToc(pdf: PDFDoc, docId: string, onProgress?: (msg: string) => void): Promise<TocData> {
-  const cached = await kvGet<TocData>(`toc3:${docId}`);
+  const cached = await kvGet<TocData>(`toc4:${docId}`);
   if (cached) return cached;
   const outline = await fromOutline(pdf);
   const toc = outline ? { entries: outline, links: [] } : await fromText(pdf, onProgress);
-  await kvSet(`toc3:${docId}`, toc);
+  await kvSet(`toc4:${docId}`, toc);
   return toc;
 }
 
