@@ -878,6 +878,7 @@ export async function mountViewer(root: HTMLElement, docId: string) {
       goPage(link.target);
       return;
     }
+    if (!m && !link && !tocData && s && s.index <= 20) toast('目次を読み込み中です。少し待ってからもう一度タップしてください');
     if (mode === 'create') {
       select(m && m.id !== selectedId ? m.id : m ? selectedId : null);
     } else {

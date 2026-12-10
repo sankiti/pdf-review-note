@@ -52,13 +52,13 @@ async function pageLines(pdf: PDFDoc, n: number): Promise<Line[]> {
   const page = await pdf.getPage(n);
   const vp = page.getViewport({ scale: 1 });
   const tc = await page.getTextContent();
-  const rows: { y: number; x: number; s: string; r: number[] }[] = [];
+  const rows: { y: number; x: number; x2: number; s: string; r: number[] }[] = [];
   for (const it of tc.items) {
     if (!('str' in it) || !it.str.trim()) continue;
     const [x, y] = [it.transform[4], it.transform[5]];
     const hh = it.height || Math.abs(it.transform[3]);
     const r = toViewRect(vp, [x, y, x + it.width, y + hh]);
-    rows.push({ y: Math.round(y), x, s: it.str, r: [Math.min(r[0], r[2]), Math.min(r[1], r[3]), Math.max(r[0], r[2]), Math.max(r[1], r[3])] });
+    rows.push({ y: Math.round(y), x, x2: x + it.width, s: it.str, r: [Math.min(r[0], r[2]), Math.min(r[1], r[3]), Math.max(r[0], r[2]), Math.max(r[1], r[3])] });
   }
   rows.sort((a, b) => b.y - a.y || a.x - b.x);
   const lines: Line[] = [];
@@ -70,7 +70,9 @@ async function pageLines(pdf: PDFDoc, n: number): Promise<Line[]> {
       const x0 = Math.min(...cur.map((c) => c.r[0])), y0 = Math.min(...cur.map((c) => c.r[1]));
       const x1 = Math.max(...cur.map((c) => c.r[2])), y1 = Math.max(...cur.map((c) => c.r[3]));
       const x = Math.max(0, x0 / vp.width), y = Math.max(0, y0 / vp.height);
-      lines.push({ text: cur.map((r) => r.s).join(''), x, y, w: Math.min(1 - x, (x1 - x0) / vp.width), h: Math.min(1 - y, (y1 - y0) / vp.height) });
+      // 離れた文字のあいだには空白を入れる（2段組の区切りを残すため）
+      const text = cur.map((r, i) => (i > 0 && r.x - cur[i - 1].x2 > 2 ? ' ' : '') + r.s).join('');
+      lines.push({ text, x, y, w: Math.min(1 - x, (x1 - x0) / vp.width), h: Math.min(1 - y, (y1 - y0) / vp.height) });
     }
     cur = [];
   };
@@ -82,10 +84,24 @@ async function pageLines(pdf: PDFDoc, n: number): Promise<Line[]> {
     cur.push(r);
   }
   flush();
-  return lines;
+  // 同じ高さに2項目並ぶ（2段組の目次）場合は、2つ目の「1-2」から先を別の行に分ける
+  const out: Line[] = [];
+  for (const l of lines) {
+    const t = z2h(l.text);
+    const ms = [...t.matchAll(/(?:^|\s)(\d+-\d+)\s*\S/g)];
+    if (ms.length < 2 || !TOC_LINE_G.test(t)) { out.push(l); continue; }
+    // 文字位置の比率で横幅を按分（近似）
+    const starts = ms.map((m) => (m.index ?? 0) + (m[0].startsWith(' ') ? 1 : 0));
+    starts.forEach((st, i) => {
+      const en = i + 1 < starts.length ? starts[i + 1] : t.length;
+      out.push({ text: t.slice(st, en).trim(), x: l.x + (l.w * st) / t.length, y: l.y, w: (l.w * (en - st)) / t.length, h: l.h });
+    });
+  }
+  return out;
 }
 
 const TOC_LINE = /^(\d+-\d+)\s*(.+?)[\s·・…\.．]{2,}(\d+)$/;
+const TOC_LINE_G = /(\d+-\d+)\s*(.+?)[\s·・…\.．]{2,}(\d+)\s+\d+-\d+/;
 
 async function fromOutline(pdf: PDFDoc): Promise<TocEntry[] | null> {
   const outline = await pdf.getOutline();
@@ -108,6 +124,71 @@ async function fromOutline(pdf: PDFDoc): Promise<TocEntry[] | null> {
   return out;
 }
 
+/**
+ * 目次の印刷ページ番号 → PDFのページ番号 を決める。
+ * 1) PDFにページラベル（印刷ページ番号）があればそれを使う
+ * 2) なければ、見出し（行頭が「1-2 事業年度」）があるページを、印刷ページ＋ずれの付近から探す。
+ *    テーマ扉のような「見出しが3つ以上並ぶページ」は見出しページとみなさない。
+ */
+async function resolvePages(
+  pdf: PDFDoc,
+  entries: { code: string; title: string; printed: number }[],
+  lastToc: number,
+  onProgress?: (msg: string) => void,
+): Promise<Map<string, number>> {
+  const out = new Map<string, number>();
+  const labels = await pdf.getPageLabels().catch(() => null);
+  if (labels?.length) {
+    const byLabel = new Map<string, number>();
+    labels.forEach((l, i) => {
+      const k = z2h(l ?? '').replace(/[^0-9]/g, '');
+      if (k && !byLabel.has(k) && i + 1 > lastToc) byLabel.set(k, i + 1);
+    });
+    for (const e of entries) {
+      const p = byLabel.get(String(e.printed));
+      if (p) out.set(e.code, p);
+    }
+    if (out.size >= entries.length * 0.8) return out;
+    out.clear();
+  }
+
+  const cache = new Map<number, string[]>();
+  const codesRe = /^(\d+-\d+)/;
+  const lineOf = async (n: number) => {
+    if (!cache.has(n)) cache.set(n, (await pageLines(pdf, n)).map((l) => compact(l.text)));
+    return cache.get(n)!;
+  };
+  const isHeadingPage = async (n: number, e: { code: string; title: string }) => {
+    if (n < 1 || n > pdf.numPages) return false;
+    const lines = await lineOf(n);
+    const key = compact(e.code + e.title).slice(0, e.code.length + 3);
+    if (!lines.some((l) => l.startsWith(key))) return false;
+    const codes = new Set(lines.map((l) => l.match(codesRe)?.[1]).filter(Boolean));
+    return codes.size < 3;
+  };
+  // ずれ（PDFページ − 印刷ページ）を最初の数項目から求める
+  let offset: number | null = null;
+  for (const e of entries.slice(0, 5)) {
+    for (let n = lastToc + 1; n <= Math.min(pdf.numPages, lastToc + e.printed + 40); n++) {
+      if (await isHeadingPage(n, e)) { offset = n - e.printed; break; }
+    }
+    if (offset !== null) break;
+  }
+  if (offset === null) return out;
+  let i = 0;
+  for (const e of entries) {
+    if (++i % 10 === 0) onProgress?.(`目次を作成中… ${i}/${entries.length}`);
+    const guess: number = e.printed + (offset as number);
+    let hit: number | null = null;
+    for (const d of [0, 1, -1, 2, -2, 3, -3]) {
+      if (await isHeadingPage(guess + d, e)) { hit = guess + d; break; }
+    }
+    if (hit !== null) offset = hit - e.printed; // 途中でずれが変わる場合に追従
+    out.set(e.code, hit ?? guess);
+  }
+  return out;
+}
+
 async function fromText(pdf: PDFDoc, onProgress?: (msg: string) => void): Promise<TocData> {
   // 目次は先頭付近にある前提（最大20ページ）
   const head = Math.min(pdf.numPages, 20);
@@ -119,26 +200,14 @@ async function fromText(pdf: PDFDoc, onProgress?: (msg: string) => void): Promis
     }
   }
   if (!entries.length) return { entries: [], links: [] };
+  // 2段組の目次は左の段→右の段の順に並べる
+  entries.sort((a, b) => a.tocPage - b.tocPage || Number(a.line.x >= 0.45) - Number(b.line.x >= 0.45) || a.line.y - b.line.y);
   const lastToc = Math.max(...entries.map((e) => e.tocPage));
 
-  // 本文で見出しを探す
-  const found = new Map<string, number>();
-  for (let n = lastToc + 1; n <= pdf.numPages; n++) {
-    if (n % 10 === 0) onProgress?.(`目次を作成中… ${n}/${pdf.numPages}`);
-    const lines = (await pageLines(pdf, n)).map((l) => compact(l.text));
-    for (const e of entries) {
-      if (found.has(e.code)) continue;
-      const key = compact(e.code + e.title).slice(0, e.code.length + 4);
-      if (lines.some((l) => l.startsWith(key) || l.includes(key))) found.set(e.code, n);
-    }
-    if (found.size === entries.length) break;
-  }
-  // 見つからなかったものは、印刷ページ番号とのずれ（中央値）で推定
-  const diffs = entries.filter((e) => found.has(e.code)).map((e) => found.get(e.code)! - e.printed).sort((a, b) => a - b);
-  const offset = diffs.length ? diffs[Math.floor(diffs.length / 2)] : null;
+  const pageOf = await resolvePages(pdf, entries, lastToc, onProgress);
   const out: TocData = { entries: [], links: [] };
   for (const e of entries) {
-    let page = found.get(e.code) ?? (offset !== null ? e.printed + offset : null);
+    let page = pageOf.get(e.code) ?? null;
     if (page !== null && (page < 1 || page > pdf.numPages)) page = null;
     out.entries.push({ title: `${e.code} ${e.title}`, page, level: 0 });
     if (page !== null) out.links.push({ page: e.tocPage, x: e.line.x, y: e.line.y, w: e.line.w, h: e.line.h, target: page });
@@ -147,11 +216,11 @@ async function fromText(pdf: PDFDoc, onProgress?: (msg: string) => void): Promis
 }
 
 export async function buildToc(pdf: PDFDoc, docId: string, onProgress?: (msg: string) => void): Promise<TocData> {
-  const cached = await kvGet<TocData>(`toc2:${docId}`);
+  const cached = await kvGet<TocData>(`toc3:${docId}`);
   if (cached) return cached;
   const outline = await fromOutline(pdf);
   const toc = outline ? { entries: outline, links: [] } : await fromText(pdf, onProgress);
-  await kvSet(`toc2:${docId}`, toc);
+  await kvSet(`toc3:${docId}`, toc);
   return toc;
 }
 
